@@ -1,0 +1,35 @@
+name: ReleaseGuard CI/CD Pipeline
+
+on:
+  push:
+    branches:
+      - main
+      - 'feature/**'
+
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  pipeline-check:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Display pipeline information
+        run: |
+          echo "ReleaseGuard CI/CD Pipeline Started"
+          echo "Branch: $GITHUB_REF_NAME"
+          echo "Commit: $GITHUB_SHA"
+          echo "Triggered by: $GITHUB_ACTOR"
+
+      - name: Verify repository files
+        run: |
+          test -f README.md
+          test -f .gitignore
+          echo "Repository verification successful"
