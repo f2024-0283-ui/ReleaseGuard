@@ -2,34 +2,117 @@ name: ReleaseGuard CI/CD Pipeline
 
 on:
   push:
-    branches:
-      - main
-      - 'feature/**'
-
+    branches: [main, 'feature/**']
   pull_request:
-    branches:
-      - main
+    branches: [main]
 
 permissions:
   contents: read
 
 jobs:
-  pipeline-check:
+  test:
     runs-on: ubuntu-latest
-
+    outputs:
+      context: ${{ steps.source.outputs.context }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
-
-      - name: Display pipeline information
-        run: |
-          echo "ReleaseGuard CI/CD Pipeline Started"
-          echo "Branch: $GITHUB_REF_NAME"
-          echo "Commit: $GITHUB_SHA"
-          echo "Triggered by: $GITHUB_ACTOR"
-
-      - name: Verify repository files
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Select team application or isolated demo
+        id: source
+        run: bash ci/select.sh "$GITHUB_REF" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Run pytest
+        env:
+          CONTEXT: ${{ steps.source.outputs.context }}
         run: |
           test -f README.md
           test -f .gitignore
-          echo "Repository verification successful"
+          python -m pip install pytest
+          if [[ "$CONTEXT" == "." ]]; then
+            python -m pip install -r requirements.txt
+            python -m pytest -v tests
+          else
+            cd ci/demo
+            python -m pytest -v
+          fi
+
+  container:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build and smoke test
+        env:
+          CONTEXT: ${{ needs.test.outputs.context }}
+        run: |
+          docker build -t "releaseguard:$GITHUB_SHA" "$CONTEXT"
+          docker run -d --name rg -p 127.0.0.1::5000 -e APP_VERSION="$GITHUB_SHA" "releaseguard:$GITHUB_SHA"
+          trap 'docker rm -f rg' EXIT
+          port=$(docker port rg 5000/tcp | cut -d: -f2)
+          python3 ci/smoke.py "$port" || { docker logs rg; exit 1; }
+      - name: Save tested release image
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.test.outputs.context == '.'
+        run: docker save -o image.tar "releaseguard:$GITHUB_SHA"
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.test.outputs.context == '.'
+        with:
+          name: tested-image
+          path: image.tar
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    needs: [test, container]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.test.outputs.context == '.'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.push.outputs.image }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: tested-image
+      - name: Publish tested image to GHCR
+        id: push
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          docker load -i image.tar
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:$GITHUB_SHA"
+          docker tag "releaseguard:$GITHUB_SHA" "$image"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$image"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    needs: publish
+    if: vars.DEPLOY_ENABLED == 'true'
+    environment: production
+    concurrency: releaseguard-production
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Run Member 4 deployment script on VM
+        env:
+          IMAGE: ${{ needs.publish.outputs.image }}
+          HOST: ${{ secrets.VM_HOST }}
+          USERNAME: ${{ secrets.VM_USER }}
+          KEY: ${{ secrets.VM_SSH_KEY }}
+          HOST_KEYS: ${{ secrets.VM_KNOWN_HOSTS }}
+        run: |
+          umask 077
+          key=$(mktemp)
+          known=$(mktemp)
+          trap 'rm -f "$key" "$known"' EXIT
+          printf '%s\n' "$KEY" > "$key"
+          printf '%s\n' "$HOST_KEYS" > "$known"
+          ssh -i "$key" -o BatchMode=yes -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$known" -o ConnectTimeout=15 \
+            "$USERNAME@$HOST" "cd /opt/releaseguard && bash scripts/deploy.sh '$IMAGE'"
