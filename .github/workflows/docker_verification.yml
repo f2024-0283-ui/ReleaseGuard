@@ -1,0 +1,59 @@
+name: Docker Compose verification
+on:
+  push:
+    branches: [aneeque_shahid_docker_check]
+permissions:
+  contents: read
+jobs:
+  docker_check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      APP_VERSION: 6679adb
+      GRAFANA_ADMIN_PASSWORD: docker-check-local-only
+      COMPOSE_PROJECT_NAME: releaseguard_check
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: 6679adb2d293bf70a5667f19bbe6968a175a6eac
+          persist-credentials: false
+      - name: Build and start the four-service stack
+        run: |
+          git rev-parse HEAD
+          docker compose config -q
+          docker compose up -d --build --wait --wait-timeout 180
+          docker compose ps
+      - name: Verify endpoints, metrics, and Grafana
+        run: |
+          curl -fsS http://127.0.0.1:5000/health | jq -e '.status == "healthy"'
+          curl -fsS http://127.0.0.1:5000/version | jq -e '.version == "6679adb"'
+          for i in $(seq 1 12); do curl -fsS http://127.0.0.1:5000/ >/dev/null; done
+          curl -fsS --retry 24 --retry-all-errors --retry-delay 3 http://127.0.0.1:9090/-/ready
+          for i in $(seq 1 35); do
+            if curl -fsSG --data-urlencode 'query=flask_http_requests_total{job="releaseguard",endpoint="/"}' http://127.0.0.1:9090/api/v1/query | jq -e '.data.result[0].value[1] == "12"'; then break; fi
+            if [ "$i" = 35 ]; then exit 1; fi
+            sleep 2
+          done
+          curl -fsS --retry 24 --retry-all-errors --retry-delay 3 -u "admin:$GRAFANA_ADMIN_PASSWORD" http://127.0.0.1:3000/api/dashboards/uid/releaseguard-overview | jq -e '.dashboard.panels | length == 4'
+          curl -fsS -u "admin:$GRAFANA_ADMIN_PASSWORD" http://127.0.0.1:3000/api/datasources/uid/releaseguard-prometheus/health | jq -e '.status == "OK"'
+      - name: Verify alert firing and recovery
+        run: |
+          docker compose stop app
+          for i in $(seq 1 75); do
+            if curl -fsS http://127.0.0.1:9093/api/v2/alerts | jq -e 'any(.[]; .labels.alertname == "ReleaseGuardAppDown")'; then break; fi
+            if [ "$i" = 75 ]; then exit 1; fi
+            sleep 2
+          done
+          docker compose up -d --no-deps --wait --wait-timeout 90 app
+          curl -fsS http://127.0.0.1:5000/health
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:9093/api/v2/alerts | jq -e 'all(.[]; .labels.alertname != "ReleaseGuardAppDown")'; then break; fi
+            if [ "$i" = 60 ]; then exit 1; fi
+            sleep 2
+          done
+      - name: Show logs on failure
+        if: failure()
+        run: docker compose logs --no-color --tail=100
+      - name: Clean up the test containers
+        if: always()
+        run: docker compose down --volumes
