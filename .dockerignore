@@ -1,0 +1,15 @@
+*
+!requirements.txt
+!app
+!app/**
+!flask-app
+!flask-app/**
+**/.env*
+**/__pycache__
+**/*.pyc
+**/.venv
+**/venv
+**/.pytest_cache
+**/tests
+**/*.pem
+**/*.key
