@@ -12,54 +12,72 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
-    outputs:
-      context: ${{ steps.source.outputs.context }}
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Select team application or isolated demo
-        id: source
-        run: bash ci/select.sh "$GITHUB_REF" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-      - name: Run pytest
-        env:
-          CONTEXT: ${{ steps.source.outputs.context }}
+      - name: Test Flask application
+        working-directory: flask-app
         run: |
-          test -f README.md
-          test -f .gitignore
-          python -m pip install pytest
-          if [[ "$CONTEXT" == "." ]]; then
-            python -m pip install -r requirements.txt
-            python -m pytest -v tests
-          else
-            cd ci/demo
-            python -m pytest -v
-          fi
+          python -m pip install -r requirements.txt
+          python -m pytest -v tests
 
   container:
     needs: test
     runs-on: ubuntu-latest
+    timeout-minutes: 12
+    outputs:
+      deploy_ready: ${{ steps.scripts.outputs.ready }}
+    env:
+      APP_VERSION: ${{ github.sha }}
+      RELEASEGUARD_IMAGE: releaseguard:${{ github.sha }}
+      GRAFANA_ADMIN_PASSWORD: ci-only-${{ github.run_id }}
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - name: Build and smoke test
-        env:
-          CONTEXT: ${{ needs.test.outputs.context }}
+      - name: Build and start Compose stack
         run: |
-          docker build -t "releaseguard:$GITHUB_SHA" "$CONTEXT"
-          docker run -d --name rg -p 127.0.0.1::5000 -e APP_VERSION="$GITHUB_SHA" "releaseguard:$GITHUB_SHA"
-          trap 'docker rm -f rg' EXIT
-          port=$(docker port rg 5000/tcp | cut -d: -f2)
-          python3 ci/smoke.py "$port" || { docker logs rg; exit 1; }
+          docker compose config -q
+          docker compose build app
+          docker compose up -d --no-build --wait --wait-timeout 180
+          docker compose ps
+      - name: Check health, commit version and metrics
+        run: python3 ci/smoke.py 5000 "$GITHUB_SHA"
+      - name: Verify monitoring
+        run: |
+          curl -fsS --retry 15 --retry-delay 2 --retry-all-errors http://127.0.0.1:9093/-/ready
+          curl -fsS --retry 20 --retry-delay 3 --retry-all-errors -u "admin:$GRAFANA_ADMIN_PASSWORD" http://127.0.0.1:3000/api/dashboards/uid/releaseguard-overview | jq -e '.dashboard.panels | length > 0'
+          for attempt in {1..30}; do
+            if curl -fsSG --data-urlencode 'query=up{job="releaseguard"}' http://127.0.0.1:9090/api/v1/query | jq -e '.data.result[0].value[1] == "1"'; then exit 0; fi
+            sleep 2
+          done
+          exit 1
+      - name: Check VM integration files
+        id: scripts
+        run: |
+          if [[ -f scripts/deploy.sh && -f scripts/rollback.sh ]]; then
+            bash -n scripts/deploy.sh
+            bash -n scripts/rollback.sh
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          elif [[ "$GITHUB_REF" == refs/heads/main && "${{ vars.DEPLOY_ENABLED == 'true' }}" == true ]]; then
+            echo "::error::Missing deployment or rollback script"
+            exit 1
+          fi
+      - name: Show app logs on failure
+        if: failure()
+        run: docker compose logs --tail=80 app
+      - name: Stop test stack
+        if: always()
+        run: docker compose down -v
       - name: Save tested release image
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.test.outputs.context == '.'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: docker save -o image.tar "releaseguard:$GITHUB_SHA"
       - uses: actions/upload-artifact@v4
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.test.outputs.context == '.'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         with:
           name: tested-image
           path: image.tar
@@ -68,7 +86,7 @@ jobs:
 
   publish:
     needs: [test, container]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.test.outputs.context == '.'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -89,11 +107,13 @@ jobs:
           docker tag "releaseguard:$GITHUB_SHA" "$image"
           echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           docker push "$image"
+          docker manifest inspect "$image" > /dev/null
+          echo "Published \`$image\`" >> "$GITHUB_STEP_SUMMARY"
           echo "image=$image" >> "$GITHUB_OUTPUT"
 
   deploy:
-    needs: publish
-    if: vars.DEPLOY_ENABLED == 'true'
+    needs: [container, publish]
+    if: vars.DEPLOY_ENABLED == 'true' && needs.container.outputs.deploy_ready == 'true'
     environment: production
     concurrency: releaseguard-production
     runs-on: ubuntu-latest

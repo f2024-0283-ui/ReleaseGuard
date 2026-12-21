@@ -1,27 +1,32 @@
-"""Require HTTP 200 from the container, without following redirects."""
+"""Check the running ReleaseGuard container from the host."""
+import json
 import sys
-import time
 from http.client import HTTPConnection
 
 
-def check(port, attempts=20):
-    for attempt in range(attempts):
-        conn = HTTPConnection("127.0.0.1", port, timeout=2)
-        try:
-            conn.request("GET", "/health")
-            status = conn.getresponse().status
-            if status == 200:
-                print("GET /health returned 200")
-                return
-            error = f"HTTP {status}"
-        except (OSError, ConnectionError) as exc:
-            error = str(exc)
-        finally:
-            conn.close()
-        if attempt + 1 < attempts:
-            time.sleep(1)
-    raise SystemExit(f"Health check failed: {error}")
+def get(port, path):
+    connection = HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        connection.request("GET", path)
+        response = connection.getresponse()
+        if response.status != 200:
+            raise SystemExit(f"{path} returned HTTP {response.status}")
+        return response.read().decode()
+    finally:
+        connection.close()
+
+
+def check(port, expected_version=None):
+    if json.loads(get(port, "/health")).get("status") != "healthy":
+        raise SystemExit("Flask reported an unhealthy status")
+    version = json.loads(get(port, "/version")).get("version")
+    if not version or (expected_version and version != expected_version):
+        raise SystemExit(f"Unexpected version {version}, expected {expected_version}")
+    get(port, "/")
+    if "flask_http_requests_total" not in get(port, "/metrics"):
+        raise SystemExit("Missing Flask request counter")
+    print(f"ReleaseGuard {version} passed health, version, homepage and metrics checks")
 
 
 if __name__ == "__main__":
-    check(int(sys.argv[1]))
+    check(int(sys.argv[1]), sys.argv[2] if len(sys.argv) > 2 else None)

@@ -1,50 +1,31 @@
 # ReleaseGuard CI/CD
 
-Pushes to main and feature/** and pull requests targeting main run the workflow.
-A branch push and an open PR can produce two runs. Check the event in Actions.
+Pushes to main and feature/** and pull requests into main run the workflow.
+A branch with an open PR can show two runs. Check the event and SHA.
 
-## Before the team app is ready
+1. Test the Flask app with Python 3.12 in flask-app. Install requirements.txt and run python -m pytest -v tests. Missing or failing tests block the container job.
+2. Build the root Dockerfile and start all four services with Compose. The smoke test checks /health, /version, / and /metrics. Grafana must load the dashboard, Alertmanager must be ready and Prometheus must see the app target up.
+3. Only a successful main push transfers the tested image to the publish job. It uses GitHub's built-in GITHUB_TOKEN with packages:write, pushes ghcr.io/f2024-0283-ui/releaseguard:<full-commit-sha> and checks the registry manifest. Look in the workflow summary for the exact tag.
+4. The production job requires both scripts and the repository Actions variable DEPLOY_ENABLED set to true. Leave it unset until the VM is prepared.
 
-On a feature branch or PR with no app, tests, requirements.txt or Dockerfile,
-CI runs the isolated Python demo in ci/demo. A green demo proves only the
-pipeline wiring. Never merge a demo-only PR into main. A partial app fails
-selection so missing team files cannot silently trigger demo tests.
-Bring both teammates' changes into an integration branch before merging
-to main. Remove ci/demo and the demo selection once integration is complete.
+## Local check
 
-To test failure handling on a feature branch, temporarily change the expected
-health status in ci/demo/test_app.py to 503, commit and push. The test job
-should fail and container should be skipped. Restore 200 and push again.
-Publishing and deployment are already excluded on feature branches.
-Keep the red and green run links for the viva.
+Follow [monitoring setup](monitoring.md) to set GRAFANA_ADMIN_PASSWORD. Free port 5000 first if the old demo is running. From the repository root run:
 
-## Team integration
+```sh
+docker compose up -d --build --wait
+python ci/smoke.py 5000
+docker compose down
+```
 
-- Member 1 supplies app/main.py, requirements.txt and tests/. Use Python 3.12.
-  Run python -m pytest -v tests from the root. No collected tests fails CI.
-- Member 2 supplies a root Dockerfile. Listen on 0.0.0.0:5000, accept APP_VERSION
-  and serve GET /health with HTTP 200 when ready. The container must start
-  without production secrets. Exclude ci/demo and local secrets in .dockerignore.
-- Only a main push with real files and both jobs green can upload the tested
-  image and push ghcr.io/f2024-0283-ui/releaseguard:<full-commit-sha>.
-  GitHub supplies GITHUB_TOKEN. Only publish requests packages:write.
-  Verify the package tag matches the commit. No latest tag is used.
-- Member 4 installs scripts/deploy.sh under /opt/releaseguard on the VM.
-  It receives one full image reference, pulls that image, supplies its SHA as
-  APP_VERSION to Compose, checks health, rolls back on failure, verifies
-  recovery and exits nonzero on a failed release even after recovery.
-  For private GHCR images configure read-only package access on the VM.
+## Deployment agreement with Member 4
 
-## Enable deployment only after VM setup
+Install the current Compose files, monitoring configuration and scripts under /opt/releaseguard on the VM. Configure read-only GHCR access there if the package is private. Set the VM Grafana password outside Git.
 
-Create a production environment restricted to main. Set VM_HOST (hostname),
-VM_USER, VM_SSH_KEY (dedicated private key) and VM_KNOWN_HOSTS (verified
-OpenSSH host entry for port 22) as environment secrets. Verify the host key
-with Member 4 through the VM console. Never commit these values.
-Set the repository Actions variable DEPLOY_ENABLED to true when ready.
-Until then the deploy job is skipped. A successful publish alone does not
-confirm deployment.
+Restrict the production environment to main. Configure VM_HOST, VM_USER, VM_SSH_KEY (dedicated private key) and VM_KNOWN_HOSTS (verified OpenSSH entry for port 22) as environment secrets. Verify the host key through the VM console. Never commit secrets.
 
-For the live demo confirm /version matches the pushed SHA, then test a
-controlled unhealthy deployment on a disposable VM and verify restoration
-of the previous SHA. Save run links and report AI assistance as required.
+The runner invokes bash scripts/deploy.sh with the full GHCR image reference as its only argument. Export RELEASEGUARD_IMAGE with that value and APP_VERSION with the tag. Pull the tagged image and use Compose with --no-build. Save the previous healthy image and version, then check both /health and /version. If unhealthy, run rollback.sh, verify the old version and return a failing exit status even when recovery succeeds. Keep production deployment disabled until that contract is tested.
+
+## Demo evidence
+
+Show a failing pytest run and the skipped container job, then a passing run. Feature branches never publish. Compare the main SHA with the registry tag and, after VM setup, the live /version response. Demonstrate rollback on a test VM. Alert recovery alone does not prove rollback.
