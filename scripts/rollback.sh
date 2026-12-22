@@ -4,8 +4,7 @@
 set -Eeuo pipefail
 
 APP_DIR="${APP_DIR:-/opt/releaseguard}"
-APP_SERVICE="${APP_SERVICE:-web}"
-HEALTH_URL="${HEALTH_URL:-http://localhost:5000/health}"
+APP_SERVICE="${APP_SERVICE:-app}"
 HEALTH_RETRIES="${HEALTH_RETRIES:-30}"
 HEALTH_INTERVAL="${HEALTH_INTERVAL:-2}"
 STATE_DIR="$APP_DIR/.state"
@@ -15,6 +14,20 @@ mkdir -p "$STATE_DIR"
 log() { echo "[$(date -u +%FT%TZ)] [rollback] $*" | tee -a "$LOG_FILE"; }
 
 cd "$APP_DIR"
+touch .env
+
+get_env() { grep -E "^$1=" .env | tail -n1 | cut -d= -f2- || true; }
+set_env() {
+  if grep -q "^$1=" .env; then sed -i "s|^$1=.*|$1=$2|" .env; else echo "$1=$2" >> .env; fi
+}
+
+GHCR_OWNER="${GHCR_OWNER:-$(get_env GHCR_OWNER)}"
+GHCR_OWNER="${GHCR_OWNER:-f2024-0283-ui}"
+IMAGE_REPO="${IMAGE_REPO:-ghcr.io/${GHCR_OWNER,,}/releaseguard}"
+APP_PORT="${APP_PORT:-$(get_env APP_PORT)}"
+APP_PORT="${APP_PORT:-5000}"
+HEALTH_URL="${HEALTH_URL:-http://localhost:${APP_PORT}/health}"
+
 TARGET_TAG="${1:-$(cat "$STATE_DIR/last_healthy_tag" 2>/dev/null || true)}"
 
 if [[ -z "$TARGET_TAG" ]]; then
@@ -22,14 +35,19 @@ if [[ -z "$TARGET_TAG" ]]; then
   exit 1
 fi
 
-log "Rolling back to $TARGET_TAG"
-sed -i "s|^IMAGE_TAG=.*|IMAGE_TAG=$TARGET_TAG|" .env 2>/dev/null || echo "IMAGE_TAG=$TARGET_TAG" >> .env
+log "Rolling back to $IMAGE_REPO:$TARGET_TAG"
+export RELEASEGUARD_IMAGE="$IMAGE_REPO:$TARGET_TAG"
+export APP_VERSION="$TARGET_TAG"
 
-IMAGE_TAG="$TARGET_TAG" docker compose pull "$APP_SERVICE" >>"$LOG_FILE" 2>&1 || log "Pull failed; trying local image cache."
-IMAGE_TAG="$TARGET_TAG" docker compose up -d --no-deps "$APP_SERVICE" >>"$LOG_FILE" 2>&1
+if [[ "${SKIP_PULL:-0}" != "1" ]]; then
+  docker compose pull "$APP_SERVICE" >>"$LOG_FILE" 2>&1 || log "Pull failed; trying local image cache."
+fi
+docker compose up -d --no-deps --no-build "$APP_SERVICE" >>"$LOG_FILE" 2>&1 || { log "Could not start $TARGET_TAG."; exit 1; }
 
 for ((i=1; i<=HEALTH_RETRIES; i++)); do
   if curl -fsS --max-time 3 "$HEALTH_URL" >/dev/null 2>&1; then
+    set_env RELEASEGUARD_IMAGE "$RELEASEGUARD_IMAGE"
+    set_env APP_VERSION "$TARGET_TAG"
     log "RECOVERY VERIFIED: $TARGET_TAG is healthy."
     exit 0
   fi
