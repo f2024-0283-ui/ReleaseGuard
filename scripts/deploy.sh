@@ -4,8 +4,7 @@
 set -Eeuo pipefail
 
 APP_DIR="${APP_DIR:-/opt/releaseguard}"
-APP_SERVICE="${APP_SERVICE:-web}"                      # service name in compose.yaml (confirm with Member 2)
-HEALTH_URL="${HEALTH_URL:-http://localhost:5000/health}"
+APP_SERVICE="${APP_SERVICE:-app}"                  # service name in compose.yaml
 HEALTH_RETRIES="${HEALTH_RETRIES:-30}"
 HEALTH_INTERVAL="${HEALTH_INTERVAL:-2}"
 STATE_DIR="$APP_DIR/.state"
@@ -24,11 +23,19 @@ exec 9>"$LOCK_FILE"
 flock -n 9 || { log "Another deployment is running. Aborting."; exit 3; }
 
 cd "$APP_DIR"
-[[ -f .env ]] || cp .env.example .env
+touch .env
 
-set_env() {  # set_env KEY VALUE -> update or append in .env
+get_env() { grep -E "^$1=" .env | tail -n1 | cut -d= -f2- || true; }
+set_env() {
   if grep -q "^$1=" .env; then sed -i "s|^$1=.*|$1=$2|" .env; else echo "$1=$2" >> .env; fi
 }
+
+GHCR_OWNER="${GHCR_OWNER:-$(get_env GHCR_OWNER)}"
+GHCR_OWNER="${GHCR_OWNER:-f2024-0283-ui}"
+IMAGE_REPO="${IMAGE_REPO:-ghcr.io/${GHCR_OWNER,,}/releaseguard}"
+APP_PORT="${APP_PORT:-$(get_env APP_PORT)}"
+APP_PORT="${APP_PORT:-5000}"
+HEALTH_URL="${HEALTH_URL:-http://localhost:${APP_PORT}/health}"
 
 check_health() {
   for ((i=1; i<=HEALTH_RETRIES; i++)); do
@@ -39,28 +46,34 @@ check_health() {
 }
 
 PREVIOUS_TAG="$(cat "$STATE_DIR/last_healthy_tag")"
-log "Deploying tag '$NEW_TAG' (last healthy: '${PREVIOUS_TAG:-none}')"
+log "Deploying $IMAGE_REPO:$NEW_TAG (last healthy: '${PREVIOUS_TAG:-none}')"
 
-if ! docker compose pull "$APP_SERVICE" 2>/dev/null; then :; fi
-set_env IMAGE_TAG "$NEW_TAG"
+# compose.yaml reads these two variables
+export RELEASEGUARD_IMAGE="$IMAGE_REPO:$NEW_TAG"
+export APP_VERSION="$NEW_TAG"
 
-if ! IMAGE_TAG="$NEW_TAG" docker compose pull "$APP_SERVICE" >>"$LOG_FILE" 2>&1; then
-  log "FAILED to pull image tag $NEW_TAG. Restoring .env and keeping current version."
-  [[ -n "$PREVIOUS_TAG" ]] && set_env IMAGE_TAG "$PREVIOUS_TAG"
-  exit 1
+# Pull the new image. If this fails, the running version is untouched.
+if [[ "${SKIP_PULL:-0}" != "1" ]]; then
+  if ! docker compose pull "$APP_SERVICE" >>"$LOG_FILE" 2>&1; then
+    log "FAILED to pull $RELEASEGUARD_IMAGE. Current version left running."
+    exit 1
+  fi
 fi
 
-IMAGE_TAG="$NEW_TAG" docker compose up -d --no-deps "$APP_SERVICE" >>"$LOG_FILE" 2>&1 || true
+UP_OK=1
+docker compose up -d --no-deps --no-build "$APP_SERVICE" >>"$LOG_FILE" 2>&1 || UP_OK=0
 
-if check_health; then
+if [[ "$UP_OK" == "1" ]] && check_health; then
   echo "$NEW_TAG" > "$STATE_DIR/last_healthy_tag"
   echo "$PREVIOUS_TAG" > "$STATE_DIR/previous_tag"
+  set_env RELEASEGUARD_IMAGE "$RELEASEGUARD_IMAGE"
+  set_env APP_VERSION "$NEW_TAG"
   log "SUCCESS: $NEW_TAG is healthy."
   docker image prune -f >/dev/null 2>&1 || true
   exit 0
 fi
 
-log "HEALTH CHECK FAILED for $NEW_TAG. Starting automatic rollback."
+log "DEPLOY FAILED for $NEW_TAG (start or health check). Starting automatic rollback."
 docker compose logs --tail=50 "$APP_SERVICE" >>"$LOG_FILE" 2>&1 || true
 if "$APP_DIR/scripts/rollback.sh" "$PREVIOUS_TAG"; then
   log "Rollback succeeded. Deployment of $NEW_TAG FAILED; service restored on $PREVIOUS_TAG."
