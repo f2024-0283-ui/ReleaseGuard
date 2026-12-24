@@ -1,6 +1,7 @@
 name: ReleaseGuard CI/CD Pipeline
 
 on:
+  workflow_dispatch:
   push:
     branches: [main, 'feature/**']
   pull_request:
@@ -56,17 +57,13 @@ jobs:
             sleep 2
           done
           exit 1
-      - name: Check VM integration files
+      - name: Prove automatic rollback and verify the recovered version
         id: scripts
         run: |
-          if [[ -f scripts/deploy.sh && -f scripts/rollback.sh ]]; then
-            bash -n scripts/deploy.sh
-            bash -n scripts/rollback.sh
-            echo "ready=true" >> "$GITHUB_OUTPUT"
-          elif [[ "$GITHUB_REF" == refs/heads/main && "${{ vars.DEPLOY_ENABLED == 'true' }}" == true ]]; then
-            echo "::error::Missing deployment or rollback script"
-            exit 1
-          fi
+          bash -n scripts/deploy.sh
+          bash -n scripts/rollback.sh
+          bash ci/rollback-test.sh
+          echo "ready=true" >> "$GITHUB_OUTPUT"
       - name: Show app logs on failure
         if: failure()
         run: docker compose logs --tail=80 app
@@ -74,10 +71,10 @@ jobs:
         if: always()
         run: docker compose down -v
       - name: Save tested release image
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
         run: docker save -o image.tar "releaseguard:$GITHUB_SHA"
       - uses: actions/upload-artifact@v4
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
         with:
           name: tested-image
           path: image.tar
@@ -86,7 +83,7 @@ jobs:
 
   publish:
     needs: [test, container]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -133,6 +130,8 @@ jobs:
           trap 'rm -f "$key" "$known"' EXIT
           printf '%s\n' "$KEY" > "$key"
           printf '%s\n' "$HOST_KEYS" > "$known"
+          tag="${IMAGE##*:}"
+          [[ "$tag" == "$GITHUB_SHA" ]]
           ssh -i "$key" -o BatchMode=yes -o StrictHostKeyChecking=yes \
             -o UserKnownHostsFile="$known" -o ConnectTimeout=15 \
-            "$USERNAME@$HOST" "cd /opt/releaseguard && bash scripts/deploy.sh '$IMAGE'"
+            "$USERNAME@$HOST" "cd /opt/releaseguard && bash scripts/deploy.sh '$tag'"
