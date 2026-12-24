@@ -1,69 +1,30 @@
-# VM Setup (Ubuntu 22.04/24.04)
+# Ubuntu deployment
 
-## 1. Create the VM
-Any provider (AWS EC2, Azure, GCP, DigitalOcean). Minimum 1 vCPU / 2 GB RAM / 20 GB disk.
-Open inbound ports in the cloud firewall: **22** (SSH), **5000** (app), **3000** (Grafana), **9090** (Prometheus). Restrict 22 to your IP if possible.
+Use a dedicated deployment account on an Ubuntu VM with Docker Engine, Compose v2, Git, Python 3 and flock installed. Verify Docker access as that account. Allow SSH from the deployment runner. Keep the monitoring ports on loopback and use SSH tunnels to view dashboards.
 
-## 2. Install Docker + Compose
-```bash
-sudo apt update && sudo apt -y upgrade
-sudo apt -y install ca-certificates curl git ufw
-curl -fsSL https://get.docker.com | sudo sh
-sudo systemctl enable --now docker
-docker compose version
-```
+## Before the first deployment
 
-## 3. Create a dedicated deploy user
-```bash
-sudo adduser --disabled-password --gecos "" deploy
-sudo usermod -aG docker deploy
-sudo mkdir -p /opt/releaseguard && sudo chown -R deploy:deploy /opt/releaseguard
-```
+1. Install the public half of a dedicated deployment key in the account's authorized_keys. Keep the private key outside the repository. Confirm key-based login before changing SSH settings.
+2. Clone https://github.com/f2024-0283-ui/ReleaseGuard.git into /opt/releaseguard as the deployment user. For an existing checkout, preserve any local changes and fast-forward main after the deployment PR merges.
+3. In that directory, set GRAFANA_ADMIN_PASSWORD to a strong unique value in a private .env file (mode 600). Use the default app service and port 5000. The scripts write RELEASEGUARD_IMAGE and APP_VERSION automatically. If GHCR is private, sign in as the deployment user using read-only package access.
+4. Run the checks below to start monitoring before the first release.
 
-## 4. Secure SSH (key-only)
-On your **local machine** generate a key dedicated to CI:
 ```bash
-ssh-keygen -t ed25519 -f releaseguard_deploy -C "github-actions-deploy" -N ""
-```
-On the VM:
-```bash
-sudo mkdir -p /home/deploy/.ssh
-sudo tee -a /home/deploy/.ssh/authorized_keys < releaseguard_deploy.pub
-sudo chown -R deploy:deploy /home/deploy/.ssh
-sudo chmod 700 /home/deploy/.ssh && sudo chmod 600 /home/deploy/.ssh/authorized_keys
-```
-Harden `/etc/ssh/sshd_config` (**test the key login in a second terminal before restarting sshd**):
-```
-PasswordAuthentication no
-PermitRootLogin no
-PubkeyAuthentication yes
-```
-```bash
-sudo systemctl restart ssh
-sudo ufw allow OpenSSH && sudo ufw allow 5000/tcp && sudo ufw allow 3000/tcp && sudo ufw allow 9090/tcp
-sudo ufw --force enable
-```
-
-## 5. Put the project on the VM
-```bash
-sudo -iu deploy
 cd /opt/releaseguard
-git clone https://github.com/f2024-0283-ui/ReleaseGuard.git .
-cp .env.example .env
-chmod +x scripts/*.sh
+docker compose config -q
+docker compose up -d prometheus grafana alertmanager
+docker compose ps
 ```
-`.env` must contain at least:
-```
-GHCR_OWNER=f2024-0283-ui
-IMAGE_TAG=latest
-```
-`compose.yaml` (Member 2) must reference the image as
-`ghcr.io/${GHCR_OWNER}/releaseguard:${IMAGE_TAG}` and use the service name set in `APP_SERVICE` (default `web`).
 
-## 6. GitHub secrets (Member 3 adds these)
-| Secret | Value |
+## GitHub settings
+
+Create the production environment restricted to main. Configure these Actions secrets at environment or repository level.
+
+| Name | Value |
 |---|---|
-| `VM_HOST` | VM public IP |
-| `VM_USER` | `deploy` |
-| `VM_SSH_KEY` | contents of `releaseguard_deploy` (private key) |
-| `VM_KNOWN_HOSTS` | output of `ssh-keyscan -H <VM_IP>` |
+| VM_HOST | VM hostname or IP without a URL prefix |
+| VM_USER | SSH deployment account |
+| VM_SSH_KEY | Complete dedicated private key, including line breaks |
+| VM_KNOWN_HOSTS | OpenSSH host entry matching VM_HOST, verified against the VM console |
+
+Set the repository Actions variable DEPLOY_ENABLED to true only after setup. Under Actions select ReleaseGuard CI/CD Pipeline, Run workflow, main. Confirm the deploy job runs and verify /version against the run's SHA. Keep the VM checkout synchronized if the scripts, Compose or monitoring files change. The workflow deploys the application image only.
